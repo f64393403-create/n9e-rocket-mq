@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/ccfos/nightingale/v6/alert/sender/provider"
 	"github.com/ccfos/nightingale/v6/models"
@@ -146,6 +147,36 @@ func TestEnqueueNotifyTask_RejectsFullOrMissingQueue(t *testing.T) {
 	}
 
 	require.False(t, c.EnqueueNotifyTask(missingChannelTask))
+}
+
+func TestSendNotifyTaskWaitsForDelivery(t *testing.T) {
+	c, quit, _ := channelResourceCache()
+	c.ctx = ctx.NewContext(context.Background(), nil, true)
+	notifyError := errors.New("provider failed")
+	p := &recordingProvider{result: &provider.NotifyResult{Err: notifyError}}
+	channel := &models.NotifyChannelConfig{ID: 1, RequestType: "http", RequestConfig: &models.RequestConfig{HTTPRequestConfig: &models.HTTPRequestConfig{URL: "$sendto"}}}
+	task := func() *NotifyTask {
+		return &NotifyTask{Request: &provider.NotifyRequest{Config: channel, Events: []*models.AlertCurEvent{{Hash: "test"}}, Sendtos: []string{"a", "b"}}, Provider: p}
+	}
+	queue := c.channelsQueue[1]
+	results := make(chan error, 1)
+	send := func() {
+		go func() { results <- c.SendNotifyTask(task()) }()
+		require.Eventually(t, func() bool { return queue.Len() == 1 }, time.Second, time.Millisecond)
+		require.Empty(t, results)
+	}
+	send()
+	require.ErrorContains(t, c.SendNotifyTask(task()), "full")
+	c.processNotifyTask(queue.PopBack().(*NotifyTask))
+	require.ErrorIs(t, <-results, notifyError)
+	require.Equal(t, [][]string{{"a"}, {"b"}}, p.recipients)
+	p.result = &provider.NotifyResult{}
+	send()
+	c.processNotifyTask(queue.PopBack().(*NotifyTask))
+	require.NoError(t, <-results)
+	send()
+	close(quit)
+	require.ErrorContains(t, <-results, "stopped")
 }
 
 func TestNotifyChannelCache_UnchangedConfigPreservesChannel(t *testing.T) {

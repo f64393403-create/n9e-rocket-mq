@@ -106,11 +106,13 @@ func NewDispatch(alertRuleCache *memsto.AlertRuleCacheType, userCache *memsto.Us
 }
 
 func (e *Dispatch) ReloadTpls() error {
-	err := e.reloadTpls()
-	if err != nil {
+	if err := e.reloadTpls(); err != nil {
 		logger.Errorf("failed to reload tpls: %v", err)
 	}
+	return e.refreshTemplates()
+}
 
+func (e *Dispatch) refreshTemplates() error {
 	duration := time.Duration(9000) * time.Millisecond
 	for {
 		time.Sleep(duration)
@@ -118,6 +120,15 @@ func (e *Dispatch) ReloadTpls() error {
 			logger.Warning("failed to reload tpls:", err)
 		}
 	}
+}
+
+// StartTemplates primes the senders before a broker can deliver its backlog.
+func (e *Dispatch) StartTemplates() error {
+	if err := e.reloadTpls(); err != nil {
+		return err
+	}
+	go e.refreshTemplates()
+	return nil
 }
 
 func (e *Dispatch) reloadTpls() error {
@@ -167,7 +178,10 @@ func (e *Dispatch) reloadTpls() error {
 }
 
 func (e *Dispatch) HandleEventWithNotifyRule(eventOrigin *models.AlertCurEvent) {
+	e.handleEventWithNotifyRule(eventOrigin, nil)
+}
 
+func (e *Dispatch) handleEventWithNotifyRule(eventOrigin *models.AlertCurEvent, attempt *deliveryAttempt) {
 	if len(eventOrigin.NotifyRuleIds) > 0 {
 		for _, notifyRuleId := range eventOrigin.NotifyRuleIds {
 			// 深拷贝新的 event，避免并发修改 event 冲突
@@ -176,6 +190,7 @@ func (e *Dispatch) HandleEventWithNotifyRule(eventOrigin *models.AlertCurEvent) 
 			logger.Infof("notify rule ids: %v, event: %s", notifyRuleId, eventCopy.Hash)
 			notifyRule := e.notifyRuleCache.Get(notifyRuleId)
 			if notifyRule == nil {
+				attempt.fail(fmt.Errorf("notify rule %d unavailable", notifyRuleId))
 				continue
 			}
 
@@ -205,6 +220,7 @@ func (e *Dispatch) HandleEventWithNotifyRule(eventOrigin *models.AlertCurEvent) 
 				notifyChannel := e.notifyChannelCache.Get(notifyRule.NotifyConfigs[i].ChannelID)
 				messageTemplate := e.messageTemplateCache.Get(notifyRule.NotifyConfigs[i].TemplateID)
 				if notifyChannel == nil {
+					attempt.fail(fmt.Errorf("notify channel %d unavailable", notifyRule.NotifyConfigs[i].ChannelID))
 					sender.NotifyRecord(e.ctx, []*models.AlertCurEvent{eventCopy}, notifyRuleId, fmt.Sprintf("notify_channel_id:%d", notifyRule.NotifyConfigs[i].ChannelID), "", "", errors.New("notify_channel not found"))
 					logger.Warningf("notify_id: %d, event:%s, channel_id:%d, template_id: %d, notify_channel not found", notifyRuleId, eventCopy.Hash, notifyRule.NotifyConfigs[i].ChannelID, notifyRule.NotifyConfigs[i].TemplateID)
 					continue
@@ -217,13 +233,19 @@ func (e *Dispatch) HandleEventWithNotifyRule(eventOrigin *models.AlertCurEvent) 
 				// 免得前后端两份例外清单再次漂移。
 				if notifyChannel.RequestType != "flashduty" && notifyChannel.RequestType != "pagerduty" &&
 					notifyChannel.Ident != "callback" && messageTemplate == nil {
+					attempt.fail(fmt.Errorf("message template %d unavailable", notifyRule.NotifyConfigs[i].TemplateID))
 					logger.Warningf("notify_id: %d, channel_name: %v, event:%s, template_id: %d, message_template not found", notifyRuleId, notifyChannel.Ident, eventCopy.Hash, notifyRule.NotifyConfigs[i].TemplateID)
 					sender.NotifyRecord(e.ctx, []*models.AlertCurEvent{eventCopy}, notifyRuleId, notifyChannel.Name, "", "", errors.New("message_template not found"))
 
 					continue
 				}
 
-				go SendByNotifyRule(e.ctx, e.userCache, e.userGroupCache, e.notifyChannelCache, e.configCvalCache, []*models.AlertCurEvent{eventCopy}, notifyRuleId, &notifyRule.NotifyConfigs[i], notifyChannel, messageTemplate)
+				attempt.run(func() {
+					key := fmt.Sprintf("notify/%d/%d/%d/%d", notifyRuleId, i, notifyChannel.ID, notifyRule.NotifyConfigs[i].TemplateID)
+					attempt.send(e.ctx, eventCopy.SubRuleId, key, func(c *ctx.Context) {
+						SendByNotifyRule(c, e.userCache, e.userGroupCache, e.notifyChannelCache, e.configCvalCache, []*models.AlertCurEvent{eventCopy}, notifyRuleId, &notifyRule.NotifyConfigs[i], notifyChannel, messageTemplate)
+					})
+				})
 			}
 		}
 	}
@@ -638,6 +660,7 @@ func SendNotifyRuleMessage(ctx *ctx.Context, userCache *memsto.UserCacheType, us
 	events []*models.AlertCurEvent, notifyRuleId int64, notifyConfig *models.NotifyConfig, notifyChannel *models.NotifyChannelConfig, messageTemplate *models.MessageTemplate) {
 	if len(events) == 0 {
 		logger.Errorf("notify_id: %d events is empty", notifyRuleId)
+		sender.FailDelivery(ctx)
 		return
 	}
 
@@ -654,6 +677,7 @@ func SendNotifyRuleMessage(ctx *ctx.Context, userCache *memsto.UserCacheType, us
 		notifyConfig, notifyChannel, tplContent, notifyChannelCache.GetHttpClient(notifyChannel.ID), siteInfo.SiteUrl)
 	if err != nil {
 		logger.Warningf("%v", err)
+		sender.FailDelivery(ctx)
 		return
 	}
 
@@ -661,18 +685,30 @@ func SendNotifyRuleMessage(ctx *ctx.Context, userCache *memsto.UserCacheType, us
 	switch notifyChannel.RequestType {
 	case "http":
 		// HTTP 类型走并发队列 (dingtalk/wecom/feishu/通用http 等都走这里)
-		success := notifyChannelCache.EnqueueNotifyTask(&memsto.NotifyTask{
+		task := &memsto.NotifyTask{
 			NotifyRuleId: notifyRuleId,
 			Provider:     nc.Provider,
 			Request:      nc.Request,
-		})
-		if !success {
+		}
+		if sender.Tracked(ctx) {
+			if err := notifyChannelCache.SendNotifyTask(task); err != nil {
+				sender.FailDelivery(ctx)
+				logger.Warningf("notify_id: %d HTTP delivery failed: %v", notifyRuleId, err)
+			}
+			return
+		}
+		if !notifyChannelCache.EnqueueNotifyTask(task) {
 			logger.Errorf("failed to enqueue notify task for channel %d, notify_id: %d", notifyChannel.ID, notifyRuleId)
 			sender.NotifyRecord(ctx, events, notifyRuleId, notifyChannel.Name,
 				GetSendTarget(nc.Request.CustomParams, nc.Request.Sendtos), "",
 				errors.New("failed to enqueue notify task, queue is full"))
 		}
 	case "smtp":
+		if sender.Tracked(ctx) {
+			err := provider.SendEmailNow(notifyChannel, events, tplContent, nc.Request.Sendtos)
+			sender.NotifyRecord(ctx, events, notifyRuleId, notifyChannel.Name, GetSendTarget(nc.Request.CustomParams, nc.Request.Sendtos), "", err)
+			return
+		}
 		// SMTP 走邮件连接池
 		nc.Request.SmtpChan = notifyChannelCache.GetSmtpClient(notifyChannel.ID)
 		result := nc.Provider.Notify(ctx.Ctx, nc.Request)
@@ -705,17 +741,31 @@ func NeedBatchContacts(requestConfig *models.HTTPRequestConfig) bool {
 // event: 告警/恢复事件
 // isSubscribe: 告警事件是否由subscribe的配置产生
 func (e *Dispatch) HandleEventNotify(event *models.AlertCurEvent, isSubscribe bool) {
-	go e.HandleEventWithNotifyRule(event)
+	e.handleEventNotify(event, isSubscribe, nil)
+}
+
+func (e *Dispatch) handleEventNotify(event *models.AlertCurEvent, isSubscribe bool, attempt *deliveryAttempt) {
+	// fillUsers below mutates the legacy event while local notify rules run.
+	ruleEvent := event.DeepCopy()
+	attempt.run(func() { e.handleEventWithNotifyRule(ruleEvent, attempt) })
 	if event.IsRecovered && event.NotifyRecovered == 0 {
 		return
 	}
 
 	if !isSubscribe {
-		go sender.SendStaticGlobalWebhook(e.ctx, event.DeepCopy(), e.Astats)
+		webhookEvent := event.DeepCopy()
+		attempt.run(func() {
+			attempt.send(e.ctx, webhookEvent.SubRuleId, "static", func(c *ctx.Context) {
+				sender.SendStaticGlobalWebhook(c, webhookEvent, e.Astats)
+			})
+		})
 	}
 
 	rule := e.alertRuleCache.Get(event.RuleId)
 	if rule == nil {
+		if len(event.NotifyChannelsJSON) != 0 || len(event.CallbacksJSON) != 0 {
+			attempt.fail(fmt.Errorf("alert rule %d unavailable", event.RuleId))
+		}
 		return
 	}
 
@@ -746,18 +796,22 @@ func (e *Dispatch) HandleEventNotify(event *models.AlertCurEvent, isSubscribe bo
 		notifyTarget.AndMerge(handler(rule, event, notifyTarget, e))
 	}
 
-	go e.Send(rule, event, notifyTarget, isSubscribe)
+	attempt.run(func() { e.send(rule, event, notifyTarget, isSubscribe, attempt) })
 
 	// 如果是不是订阅规则出现的event, 则需要处理订阅规则的event
 	if !isSubscribe {
-		e.handleSubs(event)
+		e.handleSubscriptions(event, attempt)
 	}
 }
 
 func (e *Dispatch) handleSubs(event *models.AlertCurEvent) {
+	e.handleSubscriptions(event, nil)
+}
+
+func (e *Dispatch) handleSubscriptions(event *models.AlertCurEvent, attempt *deliveryAttempt) {
 	// handle alert subscribes
 	for _, sub := range e.collectSubscribes(event) {
-		e.handleSub(sub, *event)
+		e.handleSubscription(sub, *event, attempt)
 	}
 }
 
@@ -816,6 +870,10 @@ func (e *Dispatch) subMatches(sub *models.AlertSubscribe, event *models.AlertCur
 
 // handleSub 处理订阅规则的event,注意这里event要使用值传递,因为后面会修改event的状态
 func (e *Dispatch) handleSub(sub *models.AlertSubscribe, event models.AlertCurEvent) {
+	e.handleSubscription(sub, event, nil)
+}
+
+func (e *Dispatch) handleSubscription(sub *models.AlertSubscribe, event models.AlertCurEvent, attempt *deliveryAttempt) {
 	if !e.subMatches(sub, &event) {
 		return
 	}
@@ -825,7 +883,7 @@ func (e *Dispatch) handleSub(sub *models.AlertSubscribe, event models.AlertCurEv
 	event.SubRuleId = sub.Id
 
 	LogEvent(&event, "subscribe")
-	e.HandleEventNotify(&event, true)
+	e.handleEventNotify(&event, true, attempt)
 }
 
 // CleanupNotifyMuted 命中「只屏蔽通知」跳过发送时，对与正常 dispatch 相同的 notify rule 集合
@@ -850,6 +908,10 @@ func (e *Dispatch) CleanupNotifyMuted(event *models.AlertCurEvent) {
 }
 
 func (e *Dispatch) Send(rule *models.AlertRule, event *models.AlertCurEvent, notifyTarget *NotifyTarget, isSubscribe bool) {
+	e.send(rule, event, notifyTarget, isSubscribe, nil)
+}
+
+func (e *Dispatch) send(rule *models.AlertRule, event *models.AlertCurEvent, notifyTarget *NotifyTarget, isSubscribe bool, attempt *deliveryAttempt) {
 	needSend := e.BeforeSenderHook(event)
 	if needSend {
 		for channel, uids := range notifyTarget.ToChannelUserMap() {
@@ -860,6 +922,7 @@ func (e *Dispatch) Send(rule *models.AlertRule, event *models.AlertCurEvent, not
 			e.RwLock.RUnlock()
 			if s == nil {
 				logger.Debugf("no sender for channel: %s", channel)
+				attempt.fail(fmt.Errorf("sender %s unavailable", channel))
 				continue
 			}
 
@@ -869,16 +932,25 @@ func (e *Dispatch) Send(rule *models.AlertRule, event *models.AlertCurEvent, not
 			}
 
 			logger.Debugf("send to channel:%s event:%s users:%+v", channel, event.Hash, msgCtx.Users)
-			s.Send(msgCtx)
+			attempt.send(e.ctx, event.SubRuleId, "channel/"+channel, func(c *ctx.Context) {
+				msgCtx.Ctx = c
+				s.Send(msgCtx)
+			})
 		}
 	}
 
 	// handle event callbacks
-	e.SendCallbacks(rule, notifyTarget, event)
+	e.sendCallbacks(rule, notifyTarget, event, attempt)
 
 	// handle global webhooks
 	if !event.OverrideGlobalWebhook() {
-		if e.alerting.WebhookBatchSend {
+		if attempt != nil {
+			for url, webhook := range notifyTarget.ToWebhookMap() {
+				attempt.send(e.ctx, event.SubRuleId, "webhook/"+url, func(c *ctx.Context) {
+					sender.SingleSendWebhooks(c, map[string]*models.Webhook{url: webhook}, event, e.Astats)
+				})
+			}
+		} else if e.alerting.WebhookBatchSend {
 			sender.BatchSendWebhooks(e.ctx, notifyTarget.ToWebhookMap(), event, e.Astats)
 		} else {
 			sender.SingleSendWebhooks(e.ctx, notifyTarget.ToWebhookMap(), event, e.Astats)
@@ -886,26 +958,45 @@ func (e *Dispatch) Send(rule *models.AlertRule, event *models.AlertCurEvent, not
 	}
 
 	// handle plugin call
-	go sender.MayPluginNotify(e.ctx, e.genNoticeBytes(event), e.notifyConfigCache.
-		GetNotifyScript(), e.Astats, event)
+	if script := e.notifyConfigCache.GetNotifyScript(); script.Enable && script.Content != "" {
+		notice := e.genNoticeBytes(event)
+		attempt.run(func() {
+			attempt.send(e.ctx, event.SubRuleId, "plugin", func(c *ctx.Context) {
+				sender.MayPluginNotify(c, notice, script, e.Astats, event)
+			})
+		})
+	}
 
 	if !isSubscribe {
 		// handle ibex callbacks
-		e.HandleIbex(rule, event)
+		e.handleIbex(rule, event, attempt)
 	}
 }
 
 func (e *Dispatch) SendCallbacks(rule *models.AlertRule, notifyTarget *NotifyTarget, event *models.AlertCurEvent) {
+	e.sendCallbacks(rule, notifyTarget, event, nil)
+}
+
+func (e *Dispatch) sendCallbacks(rule *models.AlertRule, notifyTarget *NotifyTarget, event *models.AlertCurEvent, attempt *deliveryAttempt) {
 	uids := notifyTarget.ToUidList()
 	urls := notifyTarget.ToCallbackList()
 	whMap := notifyTarget.ToWebhookMap()
 	ogw := event.OverrideGlobalWebhook()
+	e.RwLock.RLock()
+	callbacks := e.CallBacks
+	e.RwLock.RUnlock()
 	for _, urlStr := range urls {
 		if len(urlStr) == 0 {
 			continue
 		}
 
-		cbCtx := sender.BuildCallBackContext(e.ctx, urlStr, rule, []*models.AlertCurEvent{event}, uids, e.userCache, e.alerting.WebhookBatchSend, e.Astats)
+		cbCtx := sender.BuildCallBackContext(e.ctx, urlStr, rule, []*models.AlertCurEvent{event}, uids, e.userCache, attempt == nil && e.alerting.WebhookBatchSend, e.Astats)
+		send := func(callback sender.CallBacker) {
+			attempt.send(e.ctx, event.SubRuleId, "callback/"+urlStr, func(c *ctx.Context) {
+				cbCtx.Ctx = c
+				callback.CallBack(cbCtx)
+			})
+		}
 
 		if wh, ok := whMap[cbCtx.CallBackURL]; !ogw && ok && wh.Enable {
 			logger.Debugf("SendCallbacks: webhook[%s] is in global conf.", cbCtx.CallBackURL)
@@ -913,7 +1004,7 @@ func (e *Dispatch) SendCallbacks(rule *models.AlertRule, notifyTarget *NotifyTar
 		}
 
 		if strings.HasPrefix(urlStr, "${ibex}") {
-			e.CallBacks[models.IbexDomain].CallBack(cbCtx)
+			send(callbacks[models.IbexDomain])
 			continue
 		}
 
@@ -923,32 +1014,37 @@ func (e *Dispatch) SendCallbacks(rule *models.AlertRule, notifyTarget *NotifyTar
 
 		parsedURL, err := url.Parse(urlStr)
 		if err != nil {
+			attempt.fail(errors.New("invalid callback URL"))
 			logger.Errorf("SendCallbacks: failed to url.Parse(urlStr=%s): %v", urlStr, err)
 			continue
 		}
 
 		// process feishu card
 		if parsedURL.Host == models.FeishuDomain && parsedURL.Query().Get("card") == "1" {
-			e.CallBacks[models.FeishuCardDomain].CallBack(cbCtx)
+			send(callbacks[models.FeishuCardDomain])
 			continue
 		}
 
 		// process lark card
 		if parsedURL.Host == models.LarkDomain && parsedURL.Query().Get("card") == "1" {
-			e.CallBacks[models.LarkCardDomain].CallBack(cbCtx)
+			send(callbacks[models.LarkCardDomain])
 			continue
 		}
 
-		callBacker, ok := e.CallBacks[parsedURL.Host]
+		callBacker, ok := callbacks[parsedURL.Host]
 		if ok {
-			callBacker.CallBack(cbCtx)
+			send(callBacker)
 		} else {
-			e.CallBacks[models.DefaultDomain].CallBack(cbCtx)
+			send(callbacks[models.DefaultDomain])
 		}
 	}
 }
 
 func (e *Dispatch) HandleIbex(rule *models.AlertRule, event *models.AlertCurEvent) {
+	e.handleIbex(rule, event, nil)
+}
+
+func (e *Dispatch) handleIbex(rule *models.AlertRule, event *models.AlertCurEvent, attempt *deliveryAttempt) {
 	// 解析 RuleConfig 字段
 	var ruleConfig struct {
 		TaskTpls []*models.Tpl `json:"task_tpls"`
@@ -961,18 +1057,21 @@ func (e *Dispatch) HandleIbex(rule *models.AlertRule, event *models.AlertCurEven
 	}
 
 	for _, t := range ruleConfig.TaskTpls {
-		if t.TplId == 0 {
+		if t == nil || t.TplId == 0 {
 			continue
 		}
 
-		if len(t.Host) == 0 {
-			sender.CallIbex(e.ctx, t.TplId, event.TargetIdent,
-				e.taskTplsCache, e.targetCache, e.userCache, event, "")
-			continue
+		hosts := t.Host
+		if len(hosts) == 0 {
+			hosts = []string{event.TargetIdent}
 		}
-		for _, host := range t.Host {
-			sender.CallIbex(e.ctx, t.TplId, host,
-				e.taskTplsCache, e.targetCache, e.userCache, event, "")
+		for _, host := range hosts {
+			route := fmt.Sprintf("ibex/%d/%s", t.TplId, host)
+			attempt.send(e.ctx, event.SubRuleId, route, func(c *ctx.Context) {
+				if _, err := sender.CallIbex(c, t.TplId, host, e.taskTplsCache, e.targetCache, e.userCache, event, ""); err != nil {
+					sender.FailDelivery(c)
+				}
+			})
 		}
 	}
 }

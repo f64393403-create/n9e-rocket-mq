@@ -14,6 +14,9 @@ type Stats struct {
 	AlertNotifyErrorTotal       *prometheus.CounterVec
 	CounterAlertsTotal          *prometheus.CounterVec
 	GaugeAlertQueueSize         prometheus.Gauge
+	RocketMQEvents              *prometheus.CounterVec
+	RocketMQOutboxBytes         prometheus.Gauge
+	RocketMQInFlight            prometheus.Gauge
 	CounterRuleEval             *prometheus.CounterVec
 	CounterQueryDataErrorTotal  *prometheus.CounterVec
 	CounterQueryDataTotal       *prometheus.CounterVec
@@ -36,6 +39,15 @@ type Stats struct {
 	// GaugeHeartbeatDuration is the duration of the last heartbeat round (report and read of alive
 	// instances). Near the 30s active window, instances see each other as expired and rules may stop.
 	GaugeHeartbeatDuration prometheus.Gauge
+}
+
+// CountAlert records an occurrence once, independently of delivery retries.
+func (s *Stats) CountAlert(cluster, group string, recovered bool) {
+	eventType := "alert"
+	if recovered {
+		eventType = "recovery"
+	}
+	s.CounterAlertsTotal.WithLabelValues(cluster, eventType, group).Inc()
 }
 
 func NewSyncStats() *Stats {
@@ -112,6 +124,19 @@ func NewSyncStats() *Stats {
 		Subsystem: subsystem,
 		Name:      "alert_queue_size",
 		Help:      "The size of alert queue.",
+	})
+
+	rocketMQEvents := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace, Subsystem: subsystem, Name: "rocketmq_events_total",
+		Help: "Alert event transport operations by result.",
+	}, []string{"result"})
+	rocketMQOutboxBytes := prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace, Subsystem: subsystem, Name: "rocketmq_outbox_bytes",
+		Help: "Bytes of alert payloads awaiting broker confirmation.",
+	})
+	rocketMQInFlight := prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace, Subsystem: subsystem, Name: "rocketmq_in_flight",
+		Help: "RocketMQ alerts currently being dispatched.",
 	})
 
 	CounterMuteTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -206,6 +231,9 @@ func NewSyncStats() *Stats {
 	prometheus.MustRegister(
 		CounterAlertsTotal,
 		GaugeAlertQueueSize,
+		rocketMQEvents,
+		rocketMQOutboxBytes,
+		rocketMQInFlight,
 		AlertNotifyTotal,
 		AlertNotifyErrorTotal,
 		CounterRuleEval,
@@ -231,6 +259,9 @@ func NewSyncStats() *Stats {
 	return &Stats{
 		CounterAlertsTotal:          CounterAlertsTotal,
 		GaugeAlertQueueSize:         GaugeAlertQueueSize,
+		RocketMQEvents:              rocketMQEvents,
+		RocketMQOutboxBytes:         rocketMQOutboxBytes,
+		RocketMQInFlight:            rocketMQInFlight,
 		AlertNotifyTotal:            AlertNotifyTotal,
 		AlertNotifyErrorTotal:       AlertNotifyErrorTotal,
 		CounterRuleEval:             CounterRuleEval,

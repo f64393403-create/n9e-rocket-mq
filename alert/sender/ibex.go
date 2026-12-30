@@ -30,6 +30,7 @@ type IbexCallBacker struct {
 
 func (c *IbexCallBacker) CallBack(ctx CallBackContext) {
 	if len(ctx.CallBackURL) == 0 || len(ctx.Events) == 0 {
+		FailDelivery(ctx.Ctx)
 		logger.Warningf("event_callback_ibex: url or events is empty, url: %s", ctx.CallBackURL)
 		return
 	}
@@ -47,6 +48,7 @@ func (c *IbexCallBacker) CallBack(ctx CallBackContext) {
 func (c *IbexCallBacker) handleIbex(ctx *ctx.Context, url string, event *models.AlertCurEvent) {
 	logger.Infof("event_callback_ibex: url: %s, event: %s", url, event.Hash)
 	if imodels.DB() == nil && ctx.IsCenter {
+		FailDelivery(ctx)
 		logger.Warningf("event_callback_ibex: db is nil, event: %s", event.Hash)
 		return
 	}
@@ -66,6 +68,7 @@ func (c *IbexCallBacker) handleIbex(ctx *ctx.Context, url string, event *models.
 
 	id, err := strconv.ParseInt(idstr, 10, 64)
 	if err != nil {
+		FailDelivery(ctx)
 		logger.Errorf("event_callback_ibex: failed to parse url: %s event: %s", url, event.Hash)
 		return
 	}
@@ -82,11 +85,14 @@ func (c *IbexCallBacker) handleIbex(ctx *ctx.Context, url string, event *models.
 	}
 
 	if host == "" {
+		FailDelivery(ctx)
 		logger.Errorf("event_callback_ibex: failed to get host, id: %d, event: %s", id, event.Hash)
 		return
 	}
 
-	CallIbex(ctx, id, host, c.taskTplCache, c.targetCache, c.userCache, event, "")
+	if _, err := CallIbex(ctx, id, host, c.taskTplCache, c.targetCache, c.userCache, event, ""); err != nil {
+		FailDelivery(ctx)
+	}
 }
 
 func CallIbex(ctx *ctx.Context, id int64, host string,

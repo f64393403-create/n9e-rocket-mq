@@ -133,7 +133,10 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 
 	macros.RegisterMacro(macros.ExpandTimeFilter)
 	dscache.Init(ctx, false, config.Alert.Heartbeat.EngineName)
-	targetsOfAlertRuleCache := alert.Start(config.Alert, config.Pushgw, syncStats, alertStats, externalProcessors, targetCache, busiGroupCache, alertMuteCache, alertRuleCache, notifyConfigCache, taskTplCache, dsCache, ctx, promClients, userCache, userGroupCache, notifyRuleCache, notifyChannelCache, messageTemplateCache, configCvalCache)
+	targetsOfAlertRuleCache, alertClean, err := alert.StartWithCleanup(config.Alert, config.Pushgw, syncStats, alertStats, externalProcessors, targetCache, busiGroupCache, alertMuteCache, alertRuleCache, notifyConfigCache, taskTplCache, dsCache, ctx, promClients, userCache, userGroupCache, notifyRuleCache, notifyChannelCache, messageTemplateCache, configCvalCache)
+	if err != nil {
+		return nil, err
+	}
 
 	writers := writer.NewWriters(config.Pushgw)
 
@@ -150,6 +153,7 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 
 		tsdbInstance, err = tsdb.Open(config.EmbeddedTSDB)
 		if err != nil {
+			alertClean()
 			return nil, fmt.Errorf("failed to open embedded tsdb: %v", err)
 		}
 
@@ -189,6 +193,7 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 	go cron.CleanNotifyRecord(ctx, config.Center.CleanNotifyRecordDay)
 	go cron.CleanPipelineExecution(ctx, config.Center.CleanPipelineExecutionDay)
 	go cron.CleanAlertHisEvent(ctx, config.Center.CleanAlertHisEventDay)
+	cron.CleanAlertDeliveries(ctx)
 
 	alertrtRouter := alertrt.New(config.HTTP, config.Alert, alertMuteCache, targetCache, busiGroupCache, alertStats, ctx, externalProcessors, config.Log.Dir)
 	centerRouter := centerrt.New(config.HTTP, config.Center, config.Alert, config.Ibex,
@@ -228,6 +233,7 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 		// httpClean 优雅关闭：等在途请求处理完才返回，之后不再有 remote write
 		// 请求进到本地 tsdb，Close 不会与写入竞态
 		httpClean()
+		alertClean()
 		if tsdbInstance != nil {
 			if err := tsdbInstance.Close(); err != nil {
 				logger.Errorf("failed to close embedded tsdb: %v", err)

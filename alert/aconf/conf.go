@@ -11,6 +11,7 @@ type Alert struct {
 	EngineDelay int64
 	Heartbeat   HeartbeatConfig
 	Alerting    Alerting
+	RocketMQ    RocketMQ
 	EvalLog     evallog.Config
 }
 
@@ -82,6 +83,8 @@ type RedisPub struct {
 // evallog 子目录里——运维一般已经给日志目录做了磁盘规划，记录跟着走比落到进程
 // cwd 更可控；显式配了 [Alert.EvalLog] Dir 则以配置为准。
 func (a *Alert) PreCheck(configDir, logDir string) {
+	a.RocketMQ.setDefaults()
+
 	if a.Alerting.TemplatesDir == "" {
 		a.Alerting.TemplatesDir = path.Join(configDir, "template")
 	}

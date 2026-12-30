@@ -1,0 +1,139 @@
+# Merge with docker-compose.yaml. See rocketmq/README.md for setup and rollback.
+x-logs: &logs
+  driver: json-file
+  options:
+    max-size: "8m"
+    max-file: "3"
+
+x-rocketmq: &rocketmq
+  image: &rmq-image apache/rocketmq@sha256:455287638deddbbcd6cf48cdf988ed4d05bbac7265acc0c399d9d8228862a7d7
+  networks: [alert-mq]
+  entrypoint: ["bash", "/etc/n9e-mq/run.sh"]
+  volumes:
+    - ./rocketmq:/etc/n9e-mq:ro
+  logging: *logs
+
+x-n9e-image: &n9e-image flashcatcloud/nightingale@sha256:9051cd4fb8e9aa241df09216e29a70a67197a26fa2faed028b69191a031a14ad
+
+networks:
+  alert-mq:
+    internal: true
+
+volumes:
+  rocketmq-store:
+  alert-outbox:
+
+services:
+  rmqnamesrv:
+    <<: *rocketmq
+    command: ["nameserver"]
+    restart: always
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9876"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+
+  # A fresh Docker volume is root-owned. Only this offline setup runs as root.
+  rmq-store-init:
+    image: *rmq-image
+    network_mode: none
+    user: "0:0"
+    entrypoint: ["chown", "3000:3000", "/home/rocketmq/store"]
+    volumes:
+      - rocketmq-store:/home/rocketmq/store
+
+  rmqbroker:
+    <<: *rocketmq
+    command: ["broker"]
+    restart: always
+    stop_grace_period: 60s
+    depends_on:
+      rmqnamesrv:
+        condition: service_healthy
+      rmq-store-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./rocketmq:/etc/n9e-mq:ro
+      - rocketmq-store:/home/rocketmq/store
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10911"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 15s
+
+  rmq-init:
+    <<: *rocketmq
+    command: ["provision"]
+    depends_on:
+      rmqbroker:
+        condition: service_healthy
+
+  nightingale:
+    image: *n9e-image
+    networks: [nightingale, alert-mq]
+    environment:
+      ROCKETMQ_GO_LOG_LEVEL: warn
+      GOMEMLIMIT: 320MiB
+    volumes:
+      - type: bind
+        source: ./.rocketmq/bin/n9e
+        target: /app/n9e
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.rocketmq/center.toml
+        target: /app/etc/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - alert-outbox:/var/lib/nightingale
+    depends_on:
+      rmq-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:17000/api/n9e/version',timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+    logging: *logs
+    stop_grace_period: 60s
+
+  dispatcher:
+    image: *n9e-image
+    deploy:
+      replicas: 2
+    command: ["/app/n9e-alert", "--configs", "/app/etc"]
+    restart: always
+    stop_grace_period: 90s
+    environment:
+      GIN_MODE: release
+      TZ: Asia/Shanghai
+      ROCKETMQ_GO_LOG_LEVEL: warn
+      GOMEMLIMIT: 192MiB
+    networks: [nightingale, alert-mq]
+    volumes:
+      - type: bind
+        source: ./.rocketmq/bin/n9e-alert
+        target: /app/n9e-alert
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./.rocketmq/dispatcher:/app/etc:ro
+      - ./etc-nightingale/script:/app/etc/script:ro
+    depends_on:
+      nightingale:
+        condition: service_healthy
+      rmq-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; assert b'n9e_alert_rocketmq_in_flight ' in u.urlopen('http://127.0.0.1:19000/metrics',timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+    logging: *logs

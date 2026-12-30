@@ -78,7 +78,10 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 
 	macros.RegisterMacro(macros.ExpandTimeFilter)
 	dscache.Init(ctx, false, config.Alert.Heartbeat.EngineName)
-	Start(config.Alert, config.Pushgw, syncStats, alertStats, externalProcessors, targetCache, busiGroupCache, alertMuteCache, alertRuleCache, notifyConfigCache, taskTplsCache, dsCache, ctx, promClients, userCache, userGroupCache, notifyRuleCache, notifyChannelCache, messageTemplateCache, configCvalCache)
+	_, alertClean, err := StartWithCleanup(config.Alert, config.Pushgw, syncStats, alertStats, externalProcessors, targetCache, busiGroupCache, alertMuteCache, alertRuleCache, notifyConfigCache, taskTplsCache, dsCache, ctx, promClients, userCache, userGroupCache, notifyRuleCache, notifyChannelCache, messageTemplateCache, configCvalCache)
+	if err != nil {
+		return nil, err
+	}
 
 	r := httpx.GinEngine(config.Global.RunMode, config.HTTP,
 		configCvalCache.PrintBodyPaths, configCvalCache.PrintAccessLog)
@@ -94,20 +97,31 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 	httpClean := httpx.Init(config.HTTP, r)
 
 	return func() {
+		httpClean()
+		alertClean()
 		// evallog 的写入队列与各文件的 64KB 缓冲只有 Shutdown 会排空，
 		// 不调用就等于每次正常退出都丢掉最近一批评估记录——而重启前后恰恰最需要现场。
 		// 必须排在 logxClean 之前，否则刷盘阶段的告警日志也一并丢了。
 		evallog.Shutdown()
 		logxClean()
-		httpClean()
 	}, nil
 }
 
 func Start(alertc aconf.Alert, pushgwc pconf.Pushgw, syncStats *memsto.Stats, alertStats *astats.Stats, externalProcessors *process.ExternalProcessorsType, targetCache *memsto.TargetCacheType, busiGroupCache *memsto.BusiGroupCacheType,
 	alertMuteCache *memsto.AlertMuteCacheType, alertRuleCache *memsto.AlertRuleCacheType, notifyConfigCache *memsto.NotifyConfigCacheType, taskTplsCache *memsto.TaskTplCache, datasourceCache *memsto.DatasourceCacheType, ctx *ctx.Context,
 	promClients *prom.PromClientMap, userCache *memsto.UserCacheType, userGroupCache *memsto.UserGroupCacheType, notifyRuleCache *memsto.NotifyRuleCacheType, notifyChannelCache *memsto.NotifyChannelCacheType, messageTemplateCache *memsto.MessageTemplateCacheType, configCvalCache *memsto.CvalCache) *memsto.TargetsOfAlertRuleCacheType {
-	alertSubscribeCache := memsto.NewAlertSubscribeCache(ctx, syncStats)
-	recordingRuleCache := memsto.NewRecordingRuleCache(ctx, syncStats)
+	targets, _, err := StartWithCleanup(alertc, pushgwc, syncStats, alertStats, externalProcessors, targetCache, busiGroupCache, alertMuteCache, alertRuleCache, notifyConfigCache, taskTplsCache, datasourceCache, ctx, promClients, userCache, userGroupCache, notifyRuleCache, notifyChannelCache, messageTemplateCache, configCvalCache)
+	if err != nil {
+		logger.Errorf("failed to start alert engine: %v", err)
+	}
+	return targets
+}
+
+// StartWithCleanup lets binaries propagate broker startup failures and drain
+// clients on shutdown while preserving the embedded Start API.
+func StartWithCleanup(alertc aconf.Alert, pushgwc pconf.Pushgw, syncStats *memsto.Stats, alertStats *astats.Stats, externalProcessors *process.ExternalProcessorsType, targetCache *memsto.TargetCacheType, busiGroupCache *memsto.BusiGroupCacheType,
+	alertMuteCache *memsto.AlertMuteCacheType, alertRuleCache *memsto.AlertRuleCacheType, notifyConfigCache *memsto.NotifyConfigCacheType, taskTplsCache *memsto.TaskTplCache, datasourceCache *memsto.DatasourceCacheType, ctx *ctx.Context,
+	promClients *prom.PromClientMap, userCache *memsto.UserCacheType, userGroupCache *memsto.UserGroupCacheType, notifyRuleCache *memsto.NotifyRuleCacheType, notifyChannelCache *memsto.NotifyChannelCacheType, messageTemplateCache *memsto.MessageTemplateCacheType, configCvalCache *memsto.CvalCache) (*memsto.TargetsOfAlertRuleCacheType, func(), error) {
 	targetsOfAlertRulesCache := memsto.NewTargetOfAlertRuleCache(ctx, alertc.Heartbeat.EngineName, syncStats)
 
 	// 评估执行记录：本地文件存储，支持按规则+时间范围查询评估现场
@@ -132,36 +146,59 @@ func Start(alertc aconf.Alert, pushgwc pconf.Pushgw, syncStats *memsto.Stats, al
 		provider.UserVariableGetter = notifyConfigCache.ConfigCache.Get
 	}
 
-	naming := naming.NewNaming(ctx, alertc.Heartbeat, alertStats)
-	// TODO(dingtalkapp): 钉钉应用本次不上线，先屏蔽 Stream 主备选举入口，避免启动回调长连接；待上线时恢复本行。
-	// notifyChannelCache.SetDingtalkLeaderNaming(naming)
-
-	writers := writer.NewWriters(pushgwc)
-	record.NewScheduler(alertc, recordingRuleCache, promClients, writers, alertStats, datasourceCache)
-
-	eval.NewScheduler(alertc, externalProcessors, alertRuleCache, targetCache, targetsOfAlertRulesCache,
-		busiGroupCache, alertMuteCache, datasourceCache, promClients, naming, ctx, alertStats)
-
 	eventProcessorCache := memsto.NewEventProcessorCache(ctx, syncStats)
-
-	sender.InitStaticGlobalWebhook(alertc.Alerting.GlobalWebhook)
-
-	dp := dispatch.NewDispatch(alertRuleCache, userCache, userGroupCache, alertSubscribeCache, targetCache, notifyConfigCache, taskTplsCache, notifyRuleCache, notifyChannelCache, messageTemplateCache, eventProcessorCache, configCvalCache, alertc.Alerting, ctx, alertStats)
-	consumer := dispatch.NewConsumer(alertc.Alerting, ctx, dp, promClients, alertMuteCache)
-
-	notifyRecordConsumer := sender.NewNotifyRecordConsumer(ctx)
-
-	go dp.ReloadTpls()
-	go consumer.LoopConsume()
-	go notifyRecordConsumer.LoopConsume()
-
-	go queue.ReportQueueSize(alertStats)
-	go sender.ReportNotifyRecordQueueSize(alertStats)
-	go sender.InitEmailSender(ctx, notifyConfigCache)
+	// Alert-rule pipelines run on producers, before the broker handoff.
+	dispatch.EventProcessorCache = eventProcessorCache
+	mq := alertc.RocketMQ
+	cleanup := func() {}
+	var handler queue.Handler
+	if mq.Consumes() {
+		alertSubscribeCache := memsto.NewAlertSubscribeCache(ctx, syncStats)
+		sender.InitStaticGlobalWebhook(alertc.Alerting.GlobalWebhook)
+		dp := dispatch.NewDispatch(alertRuleCache, userCache, userGroupCache, alertSubscribeCache, targetCache, notifyConfigCache, taskTplsCache, notifyRuleCache, notifyChannelCache, messageTemplateCache, eventProcessorCache, configCvalCache, alertc.Alerting, ctx, alertStats)
+		consumer := dispatch.NewConsumer(alertc.Alerting, ctx, dp, promClients, alertMuteCache)
+		if mq.Enable {
+			if err := dp.StartTemplates(); err != nil {
+				return nil, nil, fmt.Errorf("initialize alert senders: %w", err)
+			}
+			handler = consumer.ConsumeDelivery
+		} else {
+			sender.InitEmailSender(ctx, notifyConfigCache)
+			go dp.ReloadTpls()
+			go consumer.LoopConsume()
+			go queue.ReportQueueSize(alertStats)
+		}
+	}
+	if mq.Enable {
+		bus, err := queue.OpenRocketMQ(mq, alertc.Alerting.NotifyConcurrency, alertStats, handler)
+		if err != nil {
+			return nil, nil, fmt.Errorf("start alert RocketMQ transport: %w", err)
+		}
+		externalProcessors.Publisher = bus.Publish
+		cleanup = func() {
+			if err := bus.Close(); err != nil {
+				logger.Errorf("close alert RocketMQ transport: %v", err)
+			}
+		}
+	}
+	// The center also accepts notification records from remote consumers.
+	if ctx.IsCenter {
+		go sender.NewNotifyRecordConsumer(ctx).LoopConsume()
+		go sender.ReportNotifyRecordQueueSize(alertStats)
+	}
+	if mq.Produces() {
+		// Consumer-only nodes must never own a share of the evaluation ring.
+		naming := naming.NewNaming(ctx, alertc.Heartbeat, alertStats)
+		recordingRuleCache := memsto.NewRecordingRuleCache(ctx, syncStats)
+		writers := writer.NewWriters(pushgwc)
+		record.NewScheduler(alertc, recordingRuleCache, promClients, writers, alertStats, datasourceCache)
+		eval.NewScheduler(alertc, externalProcessors, alertRuleCache, targetCache, targetsOfAlertRulesCache,
+			busiGroupCache, alertMuteCache, datasourceCache, promClients, naming, ctx, alertStats)
+	}
 
 	// 把 host 规则 -> 机器 的缓存交还给调用方：center 用它直接从内存应答
 	// /v1/n9e/targets-of-alert-rule，避免每个 edge 每轮回源都触发全量 target 扫描。
 	// 以返回值而非新增参数暴露，是为了不动嵌入方（企业版）调用的参数表；
 	// 忽略返回值的既有调用方无需改动。
-	return targetsOfAlertRulesCache
+	return targetsOfAlertRulesCache, cleanup, nil
 }

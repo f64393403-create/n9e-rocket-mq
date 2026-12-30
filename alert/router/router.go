@@ -49,9 +49,15 @@ func (rt *Router) Config(r *gin.Engine) {
 	if len(rt.HTTP.APIForService.BasicAuth) > 0 {
 		service.Use(gin.BasicAuth(rt.HTTP.APIForService.BasicAuth))
 	}
-	service.POST("/event", rt.pushEventToQueue)
+	if rt.Alert.RocketMQ.Produces() {
+		service.POST("/event", rt.pushEventToQueue)
+		service.POST("/make-event", rt.makeEvent)
+	}
 	service.POST("/event-persist", rt.eventPersist)
-	service.POST("/make-event", rt.makeEvent)
+	if rt.Ctx != nil && rt.Ctx.IsCenter {
+		service.POST("/event-delivery/claim", rt.claimDelivery)
+		service.POST("/event-delivery/update", rt.updateDelivery)
+	}
 	service.GET("/event-detail/:hash", rt.eventDetail)
 	service.GET("/alert-eval-detail/:id", rt.alertEvalDetail)
 	service.GET("/eval-records", rt.evalRecordsGet)

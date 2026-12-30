@@ -78,6 +78,8 @@ The Compose stack uses example credentials and exposes service ports for local e
 
 Nightingale queries your data sources, evaluates alert conditions, processes events, and routes notifications. Your existing data stays in its current stores.
 
+To scale alert evaluation and notification delivery independently, see [Running separate producers and dispatchers with RocketMQ](doc/api/alert-rocketmq.md).
+
 Keep Grafana for visualization and your on-call platform for scheduling, escalation, and incident response. Nightingale also includes dashboards for teams that want to explore data alongside their alerts.
 
 Nightingale ships with a built-in Flashduty media type. For schedules, acknowledgment and escalation, [send a test alert to Flashduty On-call](https://n9e.io/docs/notifications/flashduty?from=nightingale-readme).

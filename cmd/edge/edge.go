@@ -65,6 +65,7 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 	macros.RegisterMacro(macros.ExpandTimeFilter)
 	dscache.Init(ctx, false, config.Alert.Heartbeat.EngineName)
 
+	alertClean := func() {}
 	if !config.Alert.Disable {
 		configCache := memsto.NewConfigCache(ctx, syncStats, nil, "")
 		alertStats := astats.NewSyncStats()
@@ -85,8 +86,11 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 
 		externalProcessors := process.NewExternalProcessors()
 
-		alert.Start(config.Alert, config.Pushgw, syncStats, alertStats, externalProcessors, targetCache, busiGroupCache, alertMuteCache,
+		_, alertClean, err = alert.StartWithCleanup(config.Alert, config.Pushgw, syncStats, alertStats, externalProcessors, targetCache, busiGroupCache, alertMuteCache,
 			alertRuleCache, notifyConfigCache, taskTplsCache, dsCache, ctx, promClients, userCache, userGroupCache, notifyRuleCache, notifyChannelCache, messageTemplateCache, configCvalCache)
+		if err != nil {
+			return nil, err
+		}
 
 		alertrtRouter := alertrt.New(config.HTTP, config.Alert, alertMuteCache, targetCache, busiGroupCache, alertStats, ctx, externalProcessors, config.Log.Dir)
 
@@ -101,9 +105,10 @@ func Initialize(configDir string, cryptoKey string) (func(), error) {
 	httpClean := httpx.Init(config.HTTP, r)
 
 	return func() {
+		httpClean()
+		alertClean()
 		// 同 alert.Initialize：排空 evallog 的写入队列与文件缓冲，且必须早于 logxClean
 		evallog.Shutdown()
 		logxClean()
-		httpClean()
 	}, nil
 }

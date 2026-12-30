@@ -30,6 +30,8 @@ import (
 type ExternalProcessorsType struct {
 	ExternalLock sync.RWMutex
 	Processors   map[string]*Processor
+	// Publisher is wired once before the scheduler and HTTP handlers start.
+	Publisher queue.Publisher
 }
 
 var ExternalProcessors ExternalProcessorsType
@@ -73,6 +75,11 @@ type Processor struct {
 	ctx   *ctx.Context
 	Stats *astats.Stats
 
+	Publisher  queue.Publisher
+	externalMu sync.Mutex
+	ruleMu     sync.RWMutex
+	publishErr error
+
 	HandleFireEventHook    HandleEventFunc
 	HandleRecoverEventHook HandleEventFunc
 
@@ -86,6 +93,8 @@ type Processor struct {
 }
 
 func (p *Processor) Key() string {
+	p.ruleMu.RLock()
+	defer p.ruleMu.RUnlock()
 	return common.RuleKey(p.datasourceId, p.rule.Id)
 }
 
@@ -94,6 +103,9 @@ func (p *Processor) DatasourceId() int64 {
 }
 
 func (p *Processor) Hash() string {
+	// The scheduler compares external processors during HTTP ingestion.
+	p.ruleMu.RLock()
+	defer p.ruleMu.RUnlock()
 	return str.MD5(fmt.Sprintf("%d_%s_%s_%d",
 		p.rule.Id,
 		p.rule.CronPattern,
@@ -130,6 +142,23 @@ func NewProcessor(engineName string, rule *models.AlertRule, datasourceId int64,
 	return p
 }
 
+// HandleExternal serializes requests for a single rule and data source.
+// Broker-backed HTTP ingestion must wait for durable acceptance.
+func (p *Processor) HandleExternal(points []models.AnomalyPoint, firing, inhibit bool) error {
+	p.externalMu.Lock()
+	defer p.externalMu.Unlock()
+	p.publishErr = nil
+	if firing {
+		p.Handle(points, "http", inhibit)
+	} else {
+		for _, point := range points {
+			value := point.ReadableValue()
+			p.RecoverSingle(false, Hash(p.rule.Id, p.datasourceId, point), point.Timestamp, &value)
+		}
+	}
+	return p.publishErr
+}
+
 func (p *Processor) Handle(anomalyPoints []models.AnomalyPoint, from string, inhibit bool) {
 	// 有可能rule的一些配置已经发生变化，比如告警接收人、callbacks等
 	// 这些信息的修改是不会引起worker restart的，但是确实会影响告警处理逻辑
@@ -145,7 +174,9 @@ func (p *Processor) Handle(anomalyPoints []models.AnomalyPoint, from string, inh
 	// 在 rule 变化之前取到 ruleHash
 	ruleHash := p.rule.Hash()
 
+	p.ruleMu.Lock()
 	p.rule = cachedRule
+	p.ruleMu.Unlock()
 	now := time.Now().Unix()
 	alertingKeys := map[string]struct{}{}
 
@@ -352,7 +383,7 @@ func (p *Processor) HandleRecover(alertingKeys map[string]struct{}, now int64, i
 	}
 
 	hashArr := make([]string, 0, len(alertingKeys))
-	for hash, _ := range p.fires.GetAll() {
+	for _, hash := range p.fires.Keys() {
 		if _, has := alertingKeys[hash]; has {
 			continue
 		}
@@ -409,6 +440,10 @@ func (p *Processor) RecoverSingle(byRecover bool, hash string, now int64, value 
 		return
 	}
 
+	// Retain the original active event until its recovery is durable.
+	if p.Publisher != nil {
+		event = event.DeepCopy()
+	}
 	if value != nil {
 		event.TriggerValue = *value
 		if len(values) > 0 {
@@ -418,9 +453,9 @@ func (p *Processor) RecoverSingle(byRecover bool, hash string, now int64, value 
 
 	// 没查到触发阈值的vector，姑且就认为这个vector的值恢复了
 	// 我确实无法分辨，是prom中有值但是未满足阈值所以没返回，还是prom中确实丢了一些点导致没有数据可以返回，尴尬
-	p.fires.Delete(hash)
-	p.pendings.Delete(hash)
-	p.pendingsUseByRecover.Delete(hash)
+	if p.Publisher == nil {
+		p.DeleteProcessEvent(hash)
+	}
 
 	// 可能是因为调整了promql才恢复的，所以事件里边要体现最新的promql，否则用户会比较困惑
 	// 当然，其实rule的各个字段都可能发生变化了，都更新一下吧
@@ -440,7 +475,9 @@ func (p *Processor) RecoverSingle(byRecover bool, hash string, now int64, value 
 
 	p.HandleRecoverEventHook(event)
 	p.recEvent(event, evallog.StageRecovered, fmt.Sprintf("recovered, trigger_value:%s", event.TriggerValue))
-	p.pushEventToQueue(event)
+	if p.pushEventToQueue(event) && p.Publisher != nil {
+		p.DeleteProcessEvent(hash)
+	}
 }
 
 func (p *Processor) handleEvent(events []*models.AlertCurEvent) {
@@ -635,14 +672,13 @@ func (p *Processor) fireEvent(event *models.AlertCurEvent) {
 	}
 }
 
-func (p *Processor) pushEventToQueue(e *models.AlertCurEvent) {
+func (p *Processor) pushEventToQueue(e *models.AlertCurEvent) bool {
 	if !e.IsRecovered {
 		// 只屏蔽通知的事件不算作已发送，保留原 LastSentTime，
 		// 使解除屏蔽后按真正的上次发送时间计算重复通知间隔。
 		if e.NotifyMuted != 1 {
 			e.LastSentTime = e.LastEvalTime
 		}
-		p.fires.Set(e.Hash, e)
 	}
 
 	dispatch.LogEvent(e, "push_queue")
@@ -653,11 +689,21 @@ func (p *Processor) pushEventToQueue(e *models.AlertCurEvent) {
 	// 队列一旦有积压，还没被消费的那条触发事件就会被就地改写成恢复事件，
 	// 结果是 alert_his_event 落两条恢复、零条触发，alert_cur_event 什么也不留；
 	// 同时消费者 goroutine 正在读这个对象，构成 data race。
-	if !queue.EventQueue.PushFront(e.DeepCopy()) {
-		logger.Warningf("alert_eval_%d datasource_%d event_push_queue: queue is full, event:%s", p.rule.Id, p.datasourceId, e.Hash)
-		p.recEvent(e, evallog.StagePushQueueFailed, "event queue is full")
-		p.Stats.CounterRuleEvalErrorTotal.WithLabelValues(fmt.Sprintf("%v", p.DatasourceId()), "push_event_queue", p.BusiGroupCache.GetNameByBusiGroupId(p.rule.GroupId), fmt.Sprintf("%v", p.rule.Id)).Inc()
+	err := p.Publisher.Publish(e)
+	// In-memory mode historically retains the fire even when full. In
+	// broker mode a rejected write must remain eligible on the next eval.
+	if !e.IsRecovered && (err == nil || p.Publisher == nil) {
+		p.fires.Set(e.Hash, e)
 	}
+	if err != nil {
+		logger.Warningf("alert_eval_%d datasource_%d event_push_queue: %v, event:%s", p.rule.Id, p.datasourceId, err, e.Hash)
+		p.recEvent(e, evallog.StagePushQueueFailed, err.Error())
+		p.Stats.CounterRuleEvalErrorTotal.WithLabelValues(fmt.Sprintf("%v", p.DatasourceId()), "push_event_queue", p.BusiGroupCache.GetNameByBusiGroupId(p.rule.GroupId), fmt.Sprintf("%v", p.rule.Id)).Inc()
+		if p.Publisher != nil {
+			p.publishErr = err
+		}
+	}
+	return err == nil
 }
 
 func (p *Processor) RecoverAlertCurEventFromDb() {

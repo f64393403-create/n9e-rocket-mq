@@ -537,3 +537,18 @@ ALTER TABLE `datasource` MODIFY `description` text COMMENT 'description';
    PostgreSQL: ALTER TABLE alert_rule ALTER COLUMN append_tags TYPE varchar(1024);
    Usually unnecessary to run by hand: the program widens the column on startup */
 ALTER TABLE `alert_rule` MODIFY COLUMN `append_tags` varchar(1024) NOT NULL DEFAULT '' COMMENT 'split by space: service=n9e mod=api';
+
+/* Delivery receipts for the optional RocketMQ dispatch transport. */
+CREATE TABLE alert_event_delivery (
+    delivery_id varchar(36) NOT NULL PRIMARY KEY,
+    latest_hash varchar(128),
+    eval_time bigint NOT NULL,
+    event_id bigint NOT NULL,
+    owner varchar(36) NOT NULL,
+    lease_until bigint NOT NULL,
+    completed boolean NOT NULL,
+    sent text,
+    updated_at bigint NOT NULL,
+    CONSTRAINT uni_alert_event_delivery_latest_hash UNIQUE (latest_hash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE INDEX idx_event_delivery_updated ON alert_event_delivery (updated_at);

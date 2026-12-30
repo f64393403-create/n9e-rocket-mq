@@ -137,6 +137,23 @@ EngineName = "default"
 # [Alert.Alerting]
 # NotifyConcurrency = 10
 
+# Optional RocketMQ transport. See doc/api/alert-rocketmq.md for split deployment.
+# Use a dedicated topic, one shared dispatch group and a private persistent
+# outbox for each producer. The default role when enabled is "both".
+# [Alert.RocketMQ]
+# Enable = true
+# Role = "producer"
+# NameServers = ["127.0.0.1:9876"]
+# Topic = "n9e-alert-events"
+# ConsumerGroup = "n9e-alert-dispatch"
+# AccessKey = ""
+# SecretKey = ""
+# ProducerConcurrency = 8
+# SendTimeoutMs = 3000
+# OutboxPath = "data/alert-rocketmq.db"
+# OutboxMaxBytes = 1073741824
+# RetryDelayLevels = [3, 4, 5, 6, 7, 8, 9, 10]
+
 # eval execution records: what each rule evaluation queried and judged,
 # stored on local disk of the alert engine, queryable on the rule page
 # [Alert.EvalLog]

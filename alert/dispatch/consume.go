@@ -97,14 +97,14 @@ func (e *Consumer) consume(events []interface{}, sema *semaphore.Semaphore) {
 }
 
 func (e *Consumer) consumeOne(event *models.AlertCurEvent) {
+	e.dispatch.Astats.CountAlert(event.Cluster, event.GroupName, event.IsRecovered)
+	e.prepare(event)
+	e.persist(event)
+	e.notify(event, nil)
+}
+
+func (e *Consumer) prepare(event *models.AlertCurEvent) {
 	LogEvent(event, "consume")
-
-	eventType := "alert"
-	if event.IsRecovered {
-		eventType = "recovery"
-	}
-
-	e.dispatch.Astats.CounterAlertsTotal.WithLabelValues(event.Cluster, eventType, event.GroupName).Inc()
 
 	if err := event.ParseRule("rule_name"); err != nil {
 		logger.Warningf("alert_eval_%d datasource_%d failed to parse rule name: %v", event.RuleId, event.DatasourceId, err)
@@ -123,9 +123,9 @@ func (e *Consumer) consumeOne(event *models.AlertCurEvent) {
 		logger.Warningf("alert_eval_%d datasource_%d failed to parse rule note: %v", event.RuleId, event.DatasourceId, err)
 		event.RuleNote = fmt.Sprintf("failed to parse rule note: %v", err)
 	}
+}
 
-	e.persist(event)
-
+func (e *Consumer) notify(event *models.AlertCurEvent, attempt *deliveryAttempt) {
 	if event.NotifyMuted == 1 {
 		// 命中「只屏蔽通知」规则：事件已产生并记录，此处跳过全部通知渠道，
 		// 并写一条通知记录说明被哪条屏蔽规则拦截，供事件详情「通知记录」排查（含恢复事件）。
@@ -137,7 +137,7 @@ func (e *Consumer) consumeOne(event *models.AlertCurEvent) {
 		return
 	}
 
-	e.dispatch.HandleEventNotify(event, false)
+	e.dispatch.handleEventNotify(event, false, attempt)
 }
 
 // recordNotifyMuted 为「只屏蔽通知」而未发送的事件（含恢复事件）写一条通知记录，

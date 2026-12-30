@@ -13,6 +13,7 @@ import (
 	"github.com/ccfos/nightingale/v6/alert/process"
 	"github.com/ccfos/nightingale/v6/datasource/commons/eslike"
 	"github.com/ccfos/nightingale/v6/memsto"
+	"github.com/ccfos/nightingale/v6/models"
 	"github.com/ccfos/nightingale/v6/pkg/ctx"
 	"github.com/ccfos/nightingale/v6/prom"
 	"github.com/toolkits/pkg/logger"
@@ -83,6 +84,12 @@ func (s *Scheduler) LoopSyncRules(ctx context.Context) {
 	}
 }
 
+func (s *Scheduler) newProcessor(rule *models.AlertRule, dsID int64) *process.Processor {
+	p := process.NewProcessor(s.aconf.Heartbeat.EngineName, rule, dsID, s.alertRuleCache, s.targetCache, s.targetsOfAlertRuleCache, s.busiGroupCache, s.alertMuteCache, s.datasourceCache, s.ctx, s.stats)
+	p.Publisher = s.ExternalProcessors.Publisher
+	return p
+}
+
 func (s *Scheduler) syncAlertRules() {
 	// Last resort: a panic here must not take the whole engine down; the next tick retries.
 	defer func() {
@@ -122,7 +129,7 @@ func (s *Scheduler) syncAlertRules() {
 					logger.Debugf("alert_eval_%d datasource %d status is %s", rule.Id, dsId, ds.Status)
 					continue
 				}
-				processor := process.NewProcessor(s.aconf.Heartbeat.EngineName, rule, dsId, s.alertRuleCache, s.targetCache, s.targetsOfAlertRuleCache, s.busiGroupCache, s.alertMuteCache, s.datasourceCache, s.ctx, s.stats)
+				processor := s.newProcessor(rule, dsId)
 
 				alertRule := NewAlertRuleWorker(rule, dsId, processor, s.promClients, s.ctx)
 				alertRuleWorkers[alertRule.Hash()] = alertRule
@@ -132,7 +139,7 @@ func (s *Scheduler) syncAlertRules() {
 			if !naming.DatasourceHashRing.IsHit(s.aconf.Heartbeat.EngineName, strconv.FormatInt(rule.Id, 10), s.aconf.Heartbeat.Endpoint) {
 				continue
 			}
-			processor := process.NewProcessor(s.aconf.Heartbeat.EngineName, rule, 0, s.alertRuleCache, s.targetCache, s.targetsOfAlertRuleCache, s.busiGroupCache, s.alertMuteCache, s.datasourceCache, s.ctx, s.stats)
+			processor := s.newProcessor(rule, 0)
 			alertRule := NewAlertRuleWorker(rule, 0, processor, s.promClients, s.ctx)
 			alertRuleWorkers[alertRule.Hash()] = alertRule
 		} else {
@@ -150,7 +157,7 @@ func (s *Scheduler) syncAlertRules() {
 					logger.Debugf("alert_eval_%d datasource %d status is %s", rule.Id, dsId, ds.Status)
 					continue
 				}
-				processor := process.NewProcessor(s.aconf.Heartbeat.EngineName, rule, dsId, s.alertRuleCache, s.targetCache, s.targetsOfAlertRuleCache, s.busiGroupCache, s.alertMuteCache, s.datasourceCache, s.ctx, s.stats)
+				processor := s.newProcessor(rule, dsId)
 				externalRuleWorkers[processor.Key()] = processor
 			}
 		}

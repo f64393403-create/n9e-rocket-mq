@@ -201,9 +201,10 @@ func (w *NotifyConfigCacheType) GetSMTP() aconf.SMTPConfig {
 func (w *NotifyConfigCacheType) GetNotifyScript() models.NotifyScript {
 	w.RWMutex.RLock()
 	defer w.RWMutex.RUnlock()
-	if w.script.Timeout == 0 {
-		w.script.Timeout = 10
+	script := w.script
+	if script.Timeout == 0 {
+		script.Timeout = 10
 	}
 
-	return w.script
+	return script
 }

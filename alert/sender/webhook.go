@@ -61,6 +61,10 @@ func getWebhookClient(webhook *models.Webhook) *http.Client {
 }
 
 func sendWebhook(webhook *models.Webhook, event interface{}, stats *astats.Stats) (bool, string, error) {
+	return postWebhook(webhook, event, stats, false)
+}
+
+func postWebhook(webhook *models.Webhook, event interface{}, stats *astats.Stats, checkStatus bool) (bool, string, error) {
 	channel := "webhook"
 	if webhook.Type == models.RuleCallback {
 		channel = "callback"
@@ -117,6 +121,10 @@ func sendWebhook(webhook *models.Webhook, event interface{}, stats *astats.Stats
 		body, _ = io.ReadAll(resp.Body)
 	}
 
+	if checkStatus && resp.StatusCode >= 400 {
+		stats.AlertNotifyErrorTotal.WithLabelValues(channel).Inc()
+		return false, fmt.Sprintf("status_code:%d, response:%s", resp.StatusCode, string(body)), fmt.Errorf("HTTP status %d", resp.StatusCode)
+	}
 	if resp.StatusCode == 429 {
 		logger.Errorf("event_%s_fail, url: %s, response code: %d, body: %s event:%s", channel, conf.Url, resp.StatusCode, string(body), string(bs))
 		return true, fmt.Sprintf("status_code:%d, response:%s", resp.StatusCode, string(body)), fmt.Errorf("status code is 429")
@@ -128,6 +136,12 @@ func sendWebhook(webhook *models.Webhook, event interface{}, stats *astats.Stats
 
 func SingleSendWebhooks(ctx *ctx.Context, webhooks map[string]*models.Webhook, event *models.AlertCurEvent, stats *astats.Stats) {
 	for _, conf := range webhooks {
+		if Tracked(ctx) {
+			// The broker owns the retry delay. Do not sleep in a dispatch slot.
+			_, res, err := postWebhook(conf, event, stats, true)
+			NotifyRecord(ctx, []*models.AlertCurEvent{event}, 0, "webhook", conf.Url, res, err)
+			continue
+		}
 		retryCount := 0
 		for retryCount < 3 {
 			start := time.Now()

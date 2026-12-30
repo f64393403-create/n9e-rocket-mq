@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/ccfos/nightingale/v6/alert/queue"
 	"github.com/ccfos/nightingale/v6/models"
 	"github.com/ccfos/nightingale/v6/pkg/ginx"
+	"github.com/ccfos/nightingale/v6/pkg/i18nx"
 	"github.com/ccfos/nightingale/v6/pkg/poster"
 
 	"github.com/gin-gonic/gin"
@@ -22,7 +24,7 @@ import (
 func (rt *Router) pushEventToQueue(c *gin.Context) {
 	var event *models.AlertCurEvent
 	ginx.BindJSON(c, &event)
-	if event.RuleId == 0 {
+	if event == nil || event.RuleId <= 0 {
 		ginx.Bomb(200, "event is illegal")
 	}
 	event.FE2DB()
@@ -86,12 +88,27 @@ func (rt *Router) pushEventToQueue(c *gin.Context) {
 	event.NotifyGroups = strings.Join(event.NotifyGroupsJSON, " ")
 
 	dispatch.LogEvent(event, "http_push_queue")
-	if !queue.EventQueue.PushFront(event) {
-		msg := fmt.Sprintf("event:%s push_queue err: queue is full", event.Hash)
-		ginx.Bomb(200, "%s", msg)
-		logger.Warning(msg)
+	var publisher queue.Publisher
+	if rt.ExternalProcessors != nil {
+		publisher = rt.ExternalProcessors.Publisher
+	}
+	if rt.Alert.RocketMQ.Enable && publisher == nil {
+		eventPublishFailed(c)
+		return
+	}
+	if err := publisher.Publish(event); err != nil {
+		logger.Warningf("event:%s push_queue err: %v", event.Hash, err)
+		if err == queue.ErrQueueFull && publisher == nil {
+			ginx.Bomb(200, "event:%s push_queue err: queue is full", event.Hash)
+		}
+		eventPublishFailed(c)
+		return
 	}
 	ginx.NewRender(c).Message(nil)
+}
+
+func eventPublishFailed(c *gin.Context) {
+	ginx.NewRender(c).Message(i18nx.Translate(c.GetHeader("X-Language"), "Could not queue the alert event. Retry later."))
 }
 
 func (rt *Router) eventPersist(c *gin.Context) {
@@ -100,6 +117,29 @@ func (rt *Router) eventPersist(c *gin.Context) {
 	event.FE2DB()
 	err := models.EventPersist(rt.Ctx, event)
 	ginx.NewRender(c).Data(event.Id, err)
+}
+
+func (rt *Router) claimDelivery(c *gin.Context) {
+	var req models.DeliveryClaim
+	ginx.BindJSON(c, &req)
+	result, err := models.ClaimAlertDelivery(rt.Ctx, req)
+	renderDelivery(c, req.DeliveryID, result, err)
+}
+
+func (rt *Router) updateDelivery(c *gin.Context) {
+	var req models.DeliveryUpdate
+	ginx.BindJSON(c, &req)
+	err := models.UpdateAlertDelivery(rt.Ctx, req)
+	renderDelivery(c, req.DeliveryID, err == nil, err)
+}
+
+func renderDelivery(c *gin.Context, id string, result any, err error) {
+	if err != nil {
+		logger.Warningf("alert delivery %q failed: %v", id, err)
+		ginx.NewRender(c).Message(i18nx.Translate(c.GetHeader("X-Language"), "Could not confirm alert delivery. Retry later."))
+		return
+	}
+	ginx.NewRender(c).Data(result, nil)
 }
 
 type eventForm struct {
@@ -115,6 +155,9 @@ func (rt *Router) makeEvent(c *gin.Context) {
 	ginx.BindJSON(c, &events)
 	//now := time.Now().Unix()
 	for i := 0; i < len(events); i++ {
+		if events[i] == nil {
+			ginx.Bomb(200, "event is illegal")
+		}
 		node, err := naming.DatasourceHashRing.GetNode(strconv.FormatInt(events[i].DatasourceId, 10), fmt.Sprintf("%d", events[i].RuleId))
 		if err != nil {
 			logger.Warningf("event(rule_id=%d ds_id=%d) get node err:%v", events[i].RuleId, events[i].DatasourceId, err)
@@ -136,7 +179,16 @@ func (rt *Router) makeEvent(c *gin.Context) {
 			ginx.Bomb(200, "rule not exists")
 		}
 
-		if events[i].Alert {
+		if rt.Alert.RocketMQ.Enable {
+			if ruleWorker.Publisher == nil {
+				eventPublishFailed(c)
+				return
+			}
+			if err := ruleWorker.HandleExternal(events[i].AnomalyPoints, events[i].Alert, events[i].Inhibit); err != nil {
+				eventPublishFailed(c)
+				return
+			}
+		} else if events[i].Alert {
 			go ruleWorker.Handle(events[i].AnomalyPoints, "http", events[i].Inhibit)
 		} else {
 			for _, vector := range events[i].AnomalyPoints {
@@ -154,6 +206,20 @@ func forwardEvent(event *eventForm, instance string) error {
 	res, code, err := poster.PostJSON(ur, time.Second*5, []*eventForm{event}, 3)
 	if err != nil {
 		return err
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("forward event: HTTP status %d", code)
+	}
+	var response struct {
+		Err string `json:"err"`
+	}
+	if len(res) != 0 {
+		if err := json.Unmarshal(res, &response); err != nil {
+			return fmt.Errorf("invalid forward response: %w", err)
+		}
+	}
+	if response.Err != "" {
+		return fmt.Errorf("forward event: %s", response.Err)
 	}
 	logger.Infof("forward event: result=succ url=%s code=%d rule_id=%d response=%s", ur, code, event.RuleId, string(res))
 	return nil

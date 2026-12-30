@@ -44,6 +44,7 @@ func alertingCallScript(ctx *ctx.Context, stdinBytes []byte, notifyScript models
 			oldContent, err := file.ToString(fpath)
 			if err != nil {
 				logger.Errorf("event_script_notify_fail: read script file err: %v", err)
+				FailDelivery(ctx)
 				stats.AlertNotifyErrorTotal.WithLabelValues(channel).Inc()
 				return
 			}
@@ -57,6 +58,7 @@ func alertingCallScript(ctx *ctx.Context, stdinBytes []byte, notifyScript models
 			_, err := file.WriteString(fpath, config.Content)
 			if err != nil {
 				logger.Errorf("event_script_notify_fail: write script file err: %v", err)
+				FailDelivery(ctx)
 				stats.AlertNotifyErrorTotal.WithLabelValues(channel).Inc()
 				return
 			}
@@ -64,6 +66,7 @@ func alertingCallScript(ctx *ctx.Context, stdinBytes []byte, notifyScript models
 			err = os.Chmod(fpath, 0777)
 			if err != nil {
 				logger.Errorf("event_script_notify_fail: chmod script file err: %v", err)
+				FailDelivery(ctx)
 				stats.AlertNotifyErrorTotal.WithLabelValues(channel).Inc()
 				return
 			}
@@ -83,6 +86,7 @@ func alertingCallScript(ctx *ctx.Context, stdinBytes []byte, notifyScript models
 	err := startCmd(cmd)
 	if err != nil {
 		logger.Errorf("event_script_notify_fail: run cmd err: %v", err)
+		FailDelivery(ctx)
 		return
 	}
 

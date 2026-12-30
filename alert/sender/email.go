@@ -42,7 +42,14 @@ func (es *EmailSender) Send(ctx MessageContext) {
 		subject = ctx.Events[0].RuleName
 	}
 	content := BuildTplMessage(models.Email, es.contentTpl, ctx.Events)
-	es.WriteEmail(subject, content, tos, ctx.Events)
+	if Tracked(ctx.Ctx) {
+		err := SendEmail(subject, content, tos, es.smtp)
+		for _, to := range tos {
+			NotifyRecord(ctx.Ctx, ctx.Events, 0, models.Email, to, "", err)
+		}
+	} else {
+		es.WriteEmail(subject, content, tos, ctx.Events)
+	}
 
 	ctx.Stats.AlertNotifyTotal.WithLabelValues(models.Email).Add(float64(len(tos)))
 }

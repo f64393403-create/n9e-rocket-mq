@@ -363,21 +363,21 @@ func AlertHisEventUpgradeToV6(ctx *ctx.Context, dsm map[string]Datasource) error
 func EventPersist(ctx *ctx.Context, event *AlertCurEvent) error {
 	has, err := AlertCurEventExists(ctx, "hash=?", event.Hash)
 	if err != nil {
-		return fmt.Errorf("event_persist_check_exists_fail: %v rule_id=%d hash=%s", err, event.RuleId, event.Hash)
+		return fmt.Errorf("event_persist_check_exists_fail: %w rule_id=%d hash=%s", err, event.RuleId, event.Hash)
 	}
 
 	his := event.ToHis(ctx)
 
 	// 不管是告警还是恢复，全量告警里都要记录
 	if err := his.Add(ctx); err != nil {
-		return fmt.Errorf("add his event error:%v", err)
+		return fmt.Errorf("add his event error:%w", err)
 	}
 
 	if has {
 		// 活跃告警表中有记录，删之
 		err = AlertCurEventDelByHash(ctx, event.Hash)
 		if err != nil {
-			return fmt.Errorf("event_del_cur_fail: %v hash=%s", err, event.Hash)
+			return fmt.Errorf("event_del_cur_fail: %w hash=%s", err, event.Hash)
 		}
 
 		if !event.IsRecovered {
@@ -386,7 +386,7 @@ func EventPersist(ctx *ctx.Context, event *AlertCurEvent) error {
 			event.Id = his.Id
 			if event.Id > 0 {
 				if err := event.Add(ctx); err != nil {
-					return fmt.Errorf("add cur event err:%v", err)
+					return fmt.Errorf("add cur event err:%w", err)
 				}
 			}
 		}
@@ -406,7 +406,7 @@ func EventPersist(ctx *ctx.Context, event *AlertCurEvent) error {
 
 	if event.Id > 0 {
 		if err := event.Add(ctx); err != nil {
-			return fmt.Errorf("add cur event error:%v", err)
+			return fmt.Errorf("add cur event error:%w", err)
 		}
 	}
 

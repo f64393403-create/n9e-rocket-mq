@@ -2,6 +2,8 @@ package i18nx
 
 var I18N = `{
   "zh_CN": {
+    "Could not queue the alert event. Retry later.": "告警事件入队失败，请稍后重试。",
+    "Could not confirm alert delivery. Retry later.": "无法确认告警事件投递状态，请稍后重试。",
     "The Discord webhook URL looks like https://discord.com/api/webhooks/<id>/<token>": "Discord Webhook 地址形如 https://discord.com/api/webhooks/<id>/<token>",
     "The webhook was deleted in Discord, create a new one": "Webhook 已在 Discord 中被删除，请重新创建",
     "The webhook URL is incomplete or the webhook token was reset": "Webhook 地址不完整或已重置",

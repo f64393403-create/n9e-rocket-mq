@@ -49,6 +49,8 @@ _test
 /docker/pub
 /docker/n9e
 /docker/compose-bridge/mysqldata
+/docker/compose-bridge/.rocketmq/
+/docker/compose-bridge/.env
 /docker/compose-host-network/mysqldata
 /docker/compose-host-network-metric-log/mysqldata
 /docker/compose-host-network-metric-log/n9e-logs

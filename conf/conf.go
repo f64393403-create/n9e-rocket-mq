@@ -105,6 +105,9 @@ func initConfig(configDir, cryptoKey string, isCenter bool) (*ConfigType, error)
 	if err != nil {
 		return nil, err
 	}
+	if err := config.Alert.RocketMQ.Validate(config.Alert.Alerting.NotifyConcurrency); err != nil {
+		return nil, err
+	}
 
 	if config.Alert.Heartbeat.IP == "" {
 		// auto detect

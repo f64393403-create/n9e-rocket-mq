@@ -2245,3 +2245,17 @@ CREATE TABLE `source_token` (
     KEY `idx_source_type_id_token` (`source_type`, `source_id`, `token`),
     KEY `idx_source_token_token` (`token`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE alert_event_delivery (
+    delivery_id varchar(36) NOT NULL PRIMARY KEY,
+    latest_hash varchar(128),
+    eval_time bigint NOT NULL,
+    event_id bigint NOT NULL,
+    owner varchar(36) NOT NULL,
+    lease_until bigint NOT NULL,
+    completed boolean NOT NULL,
+    sent text,
+    updated_at bigint NOT NULL,
+    CONSTRAINT uni_alert_event_delivery_latest_hash UNIQUE (latest_hash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE INDEX idx_event_delivery_updated ON alert_event_delivery (updated_at);

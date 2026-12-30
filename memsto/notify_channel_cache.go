@@ -40,6 +40,7 @@ type NotifyTask struct {
 	NotifyRuleId int64
 	Request      *provider.NotifyRequest
 	Provider     provider.NotifyChannelProvider
+	done         chan error
 }
 
 // NotifyRecordFunc 通知记录函数类型
@@ -327,12 +328,22 @@ func (ncc *NotifyChannelCacheType) startNotifyConsumer(channelID int64, queue *l
 
 // processNotifyTask 处理通知任务（仅处理 http 类型）
 func (ncc *NotifyChannelCacheType) processNotifyTask(task *NotifyTask) {
+	var sendErr error
+	if task.done != nil {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				sendErr = errors.Errorf("HTTP notification panic: %v", recovered)
+			}
+			task.done <- sendErr
+		}()
+	}
 	// 现在只处理 http 类型，flashduty 保持直接发送
 	logger.Debugf("processNotifyTask: task: %+v", task)
 	if task.Request.Config.RequestType == "http" {
 		if len(task.Request.Sendtos) == 0 || ncc.needBatchContacts(task.Request.Config.RequestConfig.HTTPRequestConfig) {
 			start := time.Now()
 			resut := task.Provider.Notify(ncc.ctx.Ctx, task.Request)
+			sendErr = resut.Err
 			resp := fmt.Sprintf("send_time: %s duration: %d ms %s", time.Now().Format("2006-01-02 15:04:05"), time.Since(start).Milliseconds(), resut.Response)
 			logger.Infof("http_sendernotify_id: %d, channel_name: %v, event:%s, tplContent:%v, customParams:%v, userInfo:%+v, respBody: %v, err: %v",
 				task.NotifyRuleId, task.Request.Config.Name, task.Request.Events[0].Hash, task.Request.TplContent, task.Request.CustomParams, task.Request.Sendtos, resp, resut.Err)
@@ -348,6 +359,9 @@ func (ncc *NotifyChannelCacheType) processNotifyTask(task *NotifyTask) {
 				reqCopy.Sendtos = []string{task.Request.Sendtos[i]}
 				start := time.Now()
 				result := task.Provider.Notify(ncc.ctx.Ctx, &reqCopy)
+				if result.Err != nil {
+					sendErr = result.Err
+				}
 				resp := fmt.Sprintf("send_time: %s duration: %d ms %s", time.Now().Format("2006-01-02 15:04:05"), time.Since(start).Milliseconds(), result.Response)
 				logger.Infof("http_sender notify_id: %d, channel_name: %v, event:%s, tplContent:%v, customParams:%v, userInfo:%+v, respBody: %v, err: %v",
 					task.NotifyRuleId, task.Request.Config.Name, task.Request.Events[0].Hash, task.Request.TplContent, task.Request.CustomParams, task.Request.Sendtos[i], resp, result.Err)
@@ -457,6 +471,25 @@ func (ncc *NotifyChannelCacheType) EnqueueNotifyTask(task *NotifyTask) bool {
 	}
 
 	return success
+}
+
+// SendNotifyTask waits for the provider result while preserving the HTTP
+// channel's configured concurrency and per-recipient fan-out.
+func (ncc *NotifyChannelCacheType) SendNotifyTask(task *NotifyTask) error {
+	id := task.Request.Config.ID
+	ncc.RLock()
+	queue, quit := ncc.channelsQueue[id], ncc.queueQuitCh[id]
+	ncc.RUnlock()
+	task.done = make(chan error, 1)
+	if queue == nil || quit == nil || !queue.PushFront(task) {
+		return errors.New("HTTP notification queue unavailable or full")
+	}
+	select {
+	case err := <-task.done:
+		return err
+	case <-quit:
+		return errors.New("HTTP notification channel stopped")
+	}
 }
 
 func (ncc *NotifyChannelCacheType) SyncNotifyChannels() {

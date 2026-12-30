@@ -426,6 +426,20 @@ CREATE INDEX `idx_alert_cur_event_rule_id` ON `alert_cur_event` (`rule_id` asc);
 CREATE INDEX `idx_alert_cur_event_trigger_time_group_id` ON `alert_cur_event` (`trigger_time`, `group_id` asc);
 CREATE INDEX `idx_alert_cur_event_notify_repeat_next` ON `alert_cur_event` (`notify_repeat_next` asc);
 
+CREATE TABLE alert_event_delivery (
+    delivery_id varchar(36) NOT NULL PRIMARY KEY,
+    latest_hash varchar(128),
+    eval_time bigint NOT NULL,
+    event_id bigint NOT NULL,
+    owner varchar(36) NOT NULL,
+    lease_until bigint NOT NULL,
+    completed boolean NOT NULL,
+    sent text,
+    updated_at bigint NOT NULL,
+    CONSTRAINT uni_alert_event_delivery_latest_hash UNIQUE (latest_hash)
+);
+CREATE INDEX idx_event_delivery_updated ON alert_event_delivery (updated_at);
+
 CREATE TABLE `alert_his_event` (
     `id` integer primary key autoincrement,
     `is_recovered` tinyint(1) not null,

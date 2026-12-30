@@ -135,11 +135,14 @@ func (c *DefaultCallBacker) CallBack(ctx CallBackContext) {
 
 func doSendAndRecord(ctx *ctx.Context, url, token string, body interface{}, channel string,
 	stats *astats.Stats, events []*models.AlertCurEvent) {
-	res, err := doSend(url, body, channel, stats)
+	res, err := postNotification(url, body, channel, stats, Tracked(ctx))
 	NotifyRecord(ctx, events, 0, channel, token, res, err)
 }
 
 func NotifyRecord(ctx *ctx.Context, evts []*models.AlertCurEvent, notifyRuleID int64, channel, target, res string, err error) {
+	if err != nil {
+		FailDelivery(ctx)
+	}
 	// 一个通知可能对应多个 event，都需要记录
 	notis := make([]*models.NotificationRecord, 0, len(evts))
 	for _, evt := range evts {
@@ -182,10 +185,17 @@ func RecordNotifications(ctx *ctx.Context, notis []*models.NotificationRecord) {
 }
 
 func doSend(url string, body interface{}, channel string, stats *astats.Stats) (string, error) {
+	return postNotification(url, body, channel, stats, false)
+}
+
+func postNotification(url string, body interface{}, channel string, stats *astats.Stats, checkStatus bool) (string, error) {
 	stats.AlertNotifyTotal.WithLabelValues(channel).Inc()
 
 	start := time.Now()
 	res, code, err := poster.PostJSON(url, time.Second*5, body, 3)
+	if checkStatus && err == nil && code >= 400 {
+		err = fmt.Errorf("HTTP status %d", code)
+	}
 	res = []byte(fmt.Sprintf("duration: %d ms status_code:%d, response:%s", time.Since(start).Milliseconds(), code, string(res)))
 	if err != nil {
 		logger.Errorf("%s_sender: result=fail url=%s code=%d error=%v req:%v response=%s", channel, url, code, err, body, string(res))

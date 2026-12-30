@@ -21,6 +21,14 @@ func decryptConfig(config *ConfigType, cryptoKey string) error {
 
 	config.Redis.Password = decryptRedisPwd
 
+	if config.Alert.RocketMQ.Enable {
+		secret, err := secu.DealWithDecrypt(config.Alert.RocketMQ.SecretKey, cryptoKey)
+		if err != nil {
+			return fmt.Errorf("failed to decrypt RocketMQ secret key: %w", err)
+		}
+		config.Alert.RocketMQ.SecretKey = secret
+	}
+
 	for k := range config.HTTP.APIForService.BasicAuth {
 		decryptPwd, err := secu.DealWithDecrypt(config.HTTP.APIForService.BasicAuth[k], cryptoKey)
 		if err != nil {
