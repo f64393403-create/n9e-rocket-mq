@@ -22,13 +22,15 @@ A stock Nightingale image alone does not include this checkout's changes.
 Build on a machine with enough free space for the Go cache. For a release
 build, stage the matching frontend and optional embedded assets as in
 [the release workflow](../../../.goreleaser.yaml). These development build
-commands use the checked-in frontend and default build tags.
+commands use the checked-in frontend and default build tags. If the checkout
+has no reachable release tag, the version defaults to `v0.0.0-rocketmq.<commit>`.
 
 ```sh
 # From the repository root
 mkdir -p docker/compose-bridge/.rocketmq/bin
 chmod 700 docker/compose-bridge/.rocketmq
-version="$(git describe --tags --abbrev=0)-rocketmq.$(git rev-parse --short=12 HEAD)"
+base="$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || printf 'v0.0.0')"
+version="${base}-rocketmq.$(git rev-parse --short=12 HEAD)"
 flags="-s -w -X github.com/ccfos/nightingale/v6/pkg/version.Version=$version"
 CGO_ENABLED=0 go build -trimpath -ldflags "$flags" -o docker/compose-bridge/.rocketmq/bin/n9e ./cmd/center
 CGO_ENABLED=0 go build -trimpath -ldflags "$flags" -o docker/compose-bridge/.rocketmq/bin/n9e-alert ./cmd/alert
